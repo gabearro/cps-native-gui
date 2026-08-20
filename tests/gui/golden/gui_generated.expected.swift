@@ -71,6 +71,11 @@ func guiBridgeEncodeRequestFields(actionTag: UInt32, state: GUIState?) -> [GUIBr
     return []
   }
   var out: [GUIBridgeFieldValue] = []
+  out.append(GUIBridgeFieldValue(fieldId: 1, valueType: guiBridgeValueTypeInt64, payload: guiBridgeEncodeInt64(Int64(state.count))))
+  out.append(GUIBridgeFieldValue(fieldId: 2, valueType: guiBridgeValueTypeString, payload: guiBridgeEncodeString(state.query)))
+  out.append(GUIBridgeFieldValue(fieldId: 3, valueType: guiBridgeValueTypeString, payload: guiBridgeEncodeString(state.networkStatus)))
+  out.append(GUIBridgeFieldValue(fieldId: 4, valueType: guiBridgeValueTypeString, payload: guiBridgeEncodeString(state.lastEvent)))
+  out.append(GUIBridgeFieldValue(fieldId: 5, valueType: guiBridgeValueTypeBool, payload: Data([state.remindersEnabled ? 1 : 0])))
   return out
 }
 
@@ -289,7 +294,7 @@ final class GUIStore: ObservableObject {
     runtime.enqueue(effects)
   }
 
-  func shutdown(completion: @escaping () -> Void) {
+  func shutdown(completion: @escaping @Sendable () -> Void) {
     runtime.shutdown()
     completion()
   }

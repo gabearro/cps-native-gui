@@ -49,8 +49,8 @@ proc bridgePlaceholder*() =
 let outDir = tmpRoot / "out"
 let gen = generateGuiProject(entryFile, outDir, defaultGenerateOptions())
 assert not gen.diagnostics.hasErrors
-assert gen.bridgeEnabled
-assert normalizedPath(gen.bridgeEntry) == normalizedPath(bridgeEntry)
+assert gen.bridge.enabled
+assert normalizedPath(gen.bridge.entry) == normalizedPath(bridgeEntry)
 
 let appRoot = outDir / "BridgeHarness"
 let mainSwiftPath = appRoot / "App" / "Generated" / "GUI.generated.swift"
