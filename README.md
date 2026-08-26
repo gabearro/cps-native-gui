@@ -31,7 +31,7 @@ extended, and built with Apple's toolchain.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-native-gui@#v1.0.0
+nimble install https://github.com/gabearro/cps-native-gui@#v1.0.1
 ```
 
 ## A small application
@@ -128,7 +128,11 @@ and preserved on regeneration.
 ```sh
 nimble install -d -y
 nimble test
+nimble testMms
 ```
+
+The generator library supports ARC, ORC, and AtomicARC. `nimble testMms`
+runs its supported surface under all three memory managers.
 
 Tests cover parsing, semantic checks, golden Swift output, bridge generation,
 and the macro frontend.
@@ -136,4 +140,3 @@ and the macro frontend.
 ## License
 
 MIT
-
