@@ -1,5 +1,5 @@
 version = "1.0.1"
-author = "Gabriel Arroyo"
+author = "Gabriel Arrouye"
 description = "Nim GUI DSL and SwiftUI project generator."
 license = "MIT"
 srcDir = "src"
