@@ -71,7 +71,7 @@ const
     "id", "tabItem", "onReceive",
     "hoverEffect", "onHover", "onContinuousHover",
     "navigationBarBackButtonHidden", "navigationBarTitleDisplayMode",
-    "compositingGroup", "drawingGroup",
+    "compositingGroup", "drawingGroup", "equatable",
     "allowsTightening", "truncationMode", "textCase",
     "autocapitalization", "disableAutocorrection",
     "keyboardType", "submitLabel", "textContentType",

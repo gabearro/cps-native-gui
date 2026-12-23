@@ -46,7 +46,7 @@ final class GUIBridgeRuntime {
   private var dylib: UnsafeMutableRawPointer?
   private var table: GUIBridgeFunctionTable?
   private var loadedPath: String = ""
-  private var lastLoadTime: Date = .distantPast
+  var isLoaded: Bool { table != nil }
 
   func load(path: String) -> Bool {
     if loadedPath == path, table != nil { return true }
@@ -75,7 +75,6 @@ final class GUIBridgeRuntime {
     dylib = handle
     table = t
     loadedPath = path
-    lastLoadTime = Date()
     return true
   }
 
@@ -89,7 +88,7 @@ final class GUIBridgeRuntime {
   }
 
   func dispatch(payload: Data) -> GUIBridgeDispatchResult {
-    guard var t = table, let dispatchFn = t.dispatch else {
+    guard let t = table, let dispatchFn = t.dispatch else {
       return .empty
     }
 
@@ -117,20 +116,15 @@ final class GUIBridgeRuntime {
     return fn()
   }
 
-  func waitShutdown(timeoutMs: Int32) -> Bool {
-    guard let t = table, let fn = t.waitShutdown else { return false }
-    return fn(timeoutMs) != 0
+  // Only the copied C function pointer crosses threads. The owner must
+  // keep this library loaded until the bridge confirms the worker joined.
+  var shutdownWaiter: (@Sendable (Int32) -> Bool)? {
+    guard let fn = table?.waitShutdown else { return nil }
+    return { timeoutMs in fn(timeoutMs) == 0 }
   }
 
-  func maybeReload(path: String) {
-    let fm = FileManager.default
-    guard let attrs = try? fm.attributesOfItem(atPath: path),
-          let mtime = attrs[.modificationDate] as? Date else {
-      return
-    }
-    if mtime > lastLoadTime {
-      _ = load(path: path)
-    }
+  func waitShutdown(timeoutMs: Int32) -> Bool {
+    shutdownWaiter?(timeoutMs) ?? false
   }
 }
 

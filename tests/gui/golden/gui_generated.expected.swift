@@ -21,6 +21,8 @@ let guiBridgeValueTypeInt64: UInt8 = 2
 let guiBridgeValueTypeDouble: UInt8 = 3
 let guiBridgeValueTypeString: UInt8 = 4
 let guiBridgeValueTypeJSON: UInt8 = 5
+let guiBridgeValueTypeArrayUpdate: UInt8 = 6
+let guiBridgeValueTypeIndexedArrayUpdate: UInt8 = 7
 
 struct GUIBridgeFieldValue {
   var fieldId: UInt16
@@ -277,6 +279,7 @@ final class GUIStore: ObservableObject {
   }
 
   func send(_ action: GUIAction) {
+    guard !runtime.isShuttingDown else { return }
     var next = state
     let owner = guiActionOwner(action)
     var effects: [GUIEffectCommand] = []
@@ -290,13 +293,12 @@ final class GUIStore: ObservableObject {
         "owner": .string(guiActionOwnerText(owner))
       ]))
     }
-    state = next
+    if owner != .nim { state = next }
     runtime.enqueue(effects)
   }
 
   func shutdown(completion: @escaping @Sendable () -> Void) {
-    runtime.shutdown()
-    completion()
+    runtime.shutdown(completion: completion)
   }
 }
 

@@ -143,6 +143,7 @@ proc typedSwiftUiSymbols*(): seq[GuiApiSymbol] =
     GuiApiSymbol(name: "scrollIndicators", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),
     GuiApiSymbol(name: "scrollDismissesKeyboard", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),
     GuiApiSymbol(name: "textSelection", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),
+    GuiApiSymbol(name: "equatable", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),
     GuiApiSymbol(name: "allowsHitTesting", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),
     GuiApiSymbol(name: "onChange", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),
     GuiApiSymbol(name: "onSubmit", kind: "modifier", supportsMacOS: true, supportsIOS: true, minMacOS: "13.0", minIOS: "17.0", typed: true),

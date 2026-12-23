@@ -34,4 +34,25 @@ let actual = readFile(generatedMain)
 let expected = readFile(expectedMain)
 assert actual == expected
 
+block optionalMacIcon:
+  let projectFile = scaffold.projectPath / "project.pbxproj"
+  assert "AppIcon" notin readFile(projectFile)
+  createDir(outRoot / "assets")
+  var iconIr = irProgram
+  iconIr.program.entryFile = outRoot / "app.gui"
+  let source = outRoot / "assets" / "AppIcon.icns"
+  writeFile(source, "icns\x00\x01test")
+  discard emitXcodeProject(iconIr, outRoot, generatedFiles, diagnostics)
+  let icon = scaffold.appDir / "App" / "Resources" / "AppIcon.icns"
+  let plist = scaffold.appDir / "App" / "Generated" / "AppIcon.plist"
+  assert icon in generatedFiles and readFile(icon) == readFile(source)
+  assert plist in generatedFiles and "CFBundleIconFile" in readFile(plist)
+  let project = readFile(projectFile)
+  assert project.count("AppIcon.icns in Resources") == 2
+  assert project.count("INFOPLIST_FILE = App/Generated/AppIcon.plist;") == 2
+  removeFile(source)
+  discard emitXcodeProject(iconIr, outRoot, generatedFiles, diagnostics)
+  assert "AppIcon" notin readFile(projectFile)
+  assert not diagnostics.hasErrors
+
 echo "PASS: GUI codegen golden"

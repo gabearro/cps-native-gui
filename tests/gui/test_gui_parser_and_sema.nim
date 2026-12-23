@@ -10,7 +10,7 @@ createDir(tmpRoot / "partials")
 writeFile(tmpRoot / "partials" / "components.gui", """
 component Root {
   VStack {
-    Text("Hello")
+    Text("Hello").equatable()
   }
 }
 """)
@@ -71,6 +71,7 @@ assert parsed.diagnostics.len == 0
 
 let sem = semanticCheck(parsed.program)
 assert not sem.diagnostics.hasErrors
+assert not sem.diagnostics.anyIt(it.code == "GUI_SEMA_PASSTHROUGH_MODIFIER")
 
 writeFile(tmpRoot / "invalid.gui", """
 app Invalid {

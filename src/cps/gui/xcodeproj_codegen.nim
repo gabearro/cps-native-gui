@@ -27,8 +27,15 @@ proc writeText(path: string, content: string, generatedFiles: var seq[string]) =
   writeFile(path, content)
   generatedFiles.add path
 
-proc projectPbxproj(appName: string): string =
+proc projectPbxproj(appName: string, hasAppIcon: bool): string =
   let bundleId = toBundleId(appName)
+  let iconBuild = if hasAppIcon:
+    "\t\tA10000000000000000000005 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* AppIcon.icns */; };\n" else: ""
+  let iconFile = if hasAppIcon:
+    "\t\tA20000000000000000000006 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = \"<group>\"; };\n" else: ""
+  let iconChild = if hasAppIcon: "\t\t\t\tA20000000000000000000006 /* AppIcon.icns */,\n" else: ""
+  let iconResource = if hasAppIcon: "\t\t\t\tA10000000000000000000005 /* AppIcon.icns in Resources */,\n" else: ""
+  let iconPlist = if hasAppIcon: "\t\t\t\tINFOPLIST_FILE = App/Generated/AppIcon.plist;\n" else: ""
   fmt"""
 // !$*UTF8*$!
 {{
@@ -43,7 +50,7 @@ proc projectPbxproj(appName: string): string =
 		A10000000000000000000002 /* GUIRuntime.generated.swift in Sources */ = {{isa = PBXBuildFile; fileRef = A20000000000000000000002 /* GUIRuntime.generated.swift */; }};
 		A10000000000000000000003 /* GUIBridgeSwift.generated.swift in Sources */ = {{isa = PBXBuildFile; fileRef = A20000000000000000000004 /* GUIBridgeSwift.generated.swift */; }};
 		A10000000000000000000004 /* GUICustomSources.generated.swift in Sources */ = {{isa = PBXBuildFile; fileRef = A20000000000000000000005 /* GUICustomSources.generated.swift */; }};
-/* End PBXBuildFile section */
+{iconBuild}/* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A20000000000000000000001 /* GUI.generated.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GUI.generated.swift; sourceTree = "<group>"; }};
@@ -51,7 +58,7 @@ proc projectPbxproj(appName: string): string =
 		A20000000000000000000003 /* {appName}.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = {appName}.app; sourceTree = BUILT_PRODUCTS_DIR; }};
 		A20000000000000000000004 /* GUIBridgeSwift.generated.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GUIBridgeSwift.generated.swift; sourceTree = "<group>"; }};
 		A20000000000000000000005 /* GUICustomSources.generated.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GUICustomSources.generated.swift; sourceTree = "<group>"; }};
-/* End PBXFileReference section */
+{iconFile}/* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		A30000000000000000000001 /* Frameworks */ = {{
@@ -103,7 +110,7 @@ proc projectPbxproj(appName: string): string =
 		A40000000000000000000005 /* Resources */ = {{
 			isa = PBXGroup;
 			children = (
-			);
+{iconChild}			);
 			path = Resources;
 			sourceTree = "<group>";
 		}};
@@ -173,7 +180,7 @@ proc projectPbxproj(appName: string): string =
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-			);
+{iconResource}			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
 /* End PBXResourcesBuildPhase section */
@@ -254,7 +261,7 @@ proc projectPbxproj(appName: string): string =
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = {appName};
+{iconPlist}				INFOPLIST_KEY_CFBundleDisplayName = {appName};
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -275,7 +282,7 @@ proc projectPbxproj(appName: string): string =
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = {appName};
+{iconPlist}				INFOPLIST_KEY_CFBundleDisplayName = {appName};
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_NSPrincipalClass = NSApplication;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -418,8 +425,25 @@ proc emitXcodeProject*(
   createDir(resourcesDir)
   createDir(schemeDir)
 
+  # A precompiled icon next to the entry point works with both toolchain
+  # builds and Xcode. Keep projects without an icon byte-for-byte unchanged.
+  let iconSource = ir.program.entryFile.parentDir / "assets" / "AppIcon.icns"
+  let hasAppIcon = ir.program.entryFile.len > 0 and fileExists(iconSource)
+  if hasAppIcon:
+    let dest = resourcesDir / "AppIcon.icns"
+    copyFile(iconSource, dest)
+    generatedFiles.add dest
+    writeText(generatedDir / "AppIcon.plist", """<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
+</dict>
+</plist>
+""", generatedFiles)
+
   let pbxprojPath = projectPath / "project.pbxproj"
-  writeText(pbxprojPath, projectPbxproj(appName), generatedFiles)
+  writeText(pbxprojPath, projectPbxproj(appName, hasAppIcon), generatedFiles)
 
   let schemePath = schemeDir / (appName & ".xcscheme")
   writeText(schemePath, schemeXml(appName), generatedFiles)

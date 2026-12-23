@@ -11,6 +11,7 @@ type
     localNames: HashSet[string]
     actionCaseByName: Table[string, string]
     componentByName: Table[string, GuiComponentDecl]
+    viewInputs: ref OrderedSet[string] # shared by the nested scopes of one component
 
 proc swiftIdent(name: string): string =
   var text = ""
@@ -125,6 +126,7 @@ proc emitExpr(ctx: EmitContext, expr: GuiExpr, uiContext: bool): string =
       if id in ctx.localNames:
         id
       elif id in ctx.stateNames:
+        if ctx.viewInputs != nil: ctx.viewInputs[].incl id
         "store.state." & id
       else:
         id
@@ -137,6 +139,8 @@ proc emitExpr(ctx: EmitContext, expr: GuiExpr, uiContext: bool): string =
         id
   of geMember:
     let leftText = emitExpr(ctx, expr.left, uiContext)
+    if uiContext and ctx.viewInputs != nil and leftText == "store.state":
+      ctx.viewInputs[].incl swiftIdent(expr.ident)
     if expr.isOptional:
       leftText & "?." & swiftIdent(expr.ident)
     else:
@@ -1162,6 +1166,18 @@ const bridgeRequestCandidates = [
 proc isBridgeRequestCandidate(name: string): bool =
   swiftIdent(name) in bridgeRequestCandidates
 
+proc liveInputTag(ir: GuiIrProgram): int =
+  # Opt in explicitly. A client with a similarly named action may depend
+  # on the regular snapshot or the published state property.
+  if not ir.tokens.anyIt(it.tokenKey == "bridge.liveInput" and
+      it.value != nil and it.value.kind == geBoolLit and it.value.boolVal):
+    return -1
+  if ir.stateFields.anyIt(not it.isComputed and it.name == "inputText" and it.typ == "String"):
+    for i, action in ir.actions:
+      if action.name == "InputChanged" and action.owner == gaoNim and action.params.len == 0:
+        return i
+  -1
+
 proc emitBridgeStateHelpers(ir: GuiIrProgram, outLines: var seq[string]) =
   var storageFields: seq[GuiFieldDecl]
   for field in ir.stateFields:
@@ -1181,6 +1197,52 @@ proc emitBridgeStateHelpers(ir: GuiIrProgram, outLines: var seq[string]) =
   outLines.add "let guiBridgeValueTypeDouble: UInt8 = 3"
   outLines.add "let guiBridgeValueTypeString: UInt8 = 4"
   outLines.add "let guiBridgeValueTypeJSON: UInt8 = 5"
+  outLines.add "let guiBridgeValueTypeArrayUpdate: UInt8 = 6"
+  outLines.add "let guiBridgeValueTypeIndexedArrayUpdate: UInt8 = 7"
+  if storageFields.anyIt(it.typ.strip().endsWith("[]")):
+    outLines.add """
+
+private struct GUIBridgeArrayUpdate<Element: Decodable>: Decodable {
+  let previousCount: Int
+  let removeFirst: Int
+  let items: [Element]
+}
+
+private struct GUIBridgeIndexedArrayUpdate<Element: Decodable>: Decodable {
+  let previousCount: Int
+  let indices: [Int]
+  let items: [Element]
+}
+
+private func guiBridgeApplyArrayUpdate<Element: Decodable>(
+  _ array: inout [Element], valueType: UInt8, payload: Data
+) -> Bool {
+  switch valueType {
+  case guiBridgeValueTypeArrayUpdate:
+    guard let update = try? JSONDecoder().decode(GUIBridgeArrayUpdate<Element>.self, from: payload),
+          update.previousCount == array.count,
+          (0...array.count).contains(update.removeFirst) else { return false }
+    array.removeFirst(update.removeFirst)
+    array.append(contentsOf: update.items)
+  case guiBridgeValueTypeIndexedArrayUpdate:
+    guard let update = try? JSONDecoder().decode(GUIBridgeIndexedArrayUpdate<Element>.self, from: payload),
+          update.previousCount == array.count,
+          !update.indices.isEmpty,
+          update.indices.count == update.items.count else { return false }
+    // Validate the entire update before writing even the first element.
+    var previous = -1
+    for index in update.indices {
+      guard index > previous, index < array.count else { return false }
+      previous = index
+    }
+    for (index, item) in zip(update.indices, update.items) {
+      array[index] = item
+    }
+  default:
+    return false
+  }
+  return true
+}"""
   outLines.add ""
   outLines.add "struct GUIBridgeFieldValue {"
   outLines.add "  var fieldId: UInt16"
@@ -1230,10 +1292,24 @@ proc emitBridgeStateHelpers(ir: GuiIrProgram, outLines: var seq[string]) =
   outLines.add "  if let pollTag = guiBridgePollActionTag, actionTag == pollTag {"
   outLines.add "    return []"
   outLines.add "  }"
+  let liveInput = liveInputTag(ir)
+  if liveInput >= 0:
+    let inputId = storageFields.mapIt(it.name).find("inputText") + 1
+    outLines.add "  if actionTag == " & $liveInput & " {"
+    outLines.add "    return [GUIBridgeFieldValue(fieldId: " & $inputId &
+      ", valueType: guiBridgeValueTypeString, payload: guiBridgeEncodeString(state.inputText))]"
+    outLines.add "  }"
   outLines.add "  var out: [GUIBridgeFieldValue] = []"
 
+  # A bridge may publish large read-only scalar snapshots. Keep their ABI
+  # positions for incoming patches without copying them into each action.
+  var outputOnly: seq[string]
+  for token in ir.tokens:
+    if token.tokenKey == "bridge.outputOnly" and token.value != nil and token.value.kind == geStringLit:
+      outputOnly = token.value.strVal.split(',').mapIt(it.strip())
   for i, field in storageFields:
-    # Send all scalar state fields to the bridge for non-poll actions.
+    if field.name in outputOnly: continue
+    # Send editable scalar state fields for ordinary actions.
     # Array/complex types are skipped by the "json" kind fallthrough below.
     # Poll actions already return [] above, so this doesn't affect idle overhead.
     let fName = swiftIdent(field.name)
@@ -1321,7 +1397,10 @@ proc emitBridgeStateHelpers(ir: GuiIrProgram, outLines: var seq[string]) =
       outLines.add "      state." & fName & " = decoded"
       outLines.add "      return true"
       outLines.add "    }"
-      outLines.add "    return false"
+      if field.typ.strip().endsWith("[]"):
+        outLines.add "    return guiBridgeApplyArrayUpdate(&state." & fName & ", valueType: valueType, payload: payload)"
+      else:
+        outLines.add "    return false"
 
   outLines.add "  default:"
   outLines.add "    return false"
@@ -1329,10 +1408,94 @@ proc emitBridgeStateHelpers(ir: GuiIrProgram, outLines: var seq[string]) =
   outLines.add "}"
   outLines.add ""
 
-proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
+type MessageRoute = object
+  action, stream: string
+  request, response: int
+
+proc messageRoutes(ir: GuiIrProgram, diagnostics: var seq[GuiDiagnostic]): seq[MessageRoute] =
+  ## Each semicolon-separated triple selects an action, input and reply.
+  ## Neither payload needs to enter the observable state of the application.
+  for token in ir.tokens:
+    if token.tokenKey != "bridge.messages": continue
+    let value = if token.value != nil and token.value.kind == geStringLit: token.value.strVal else: ""
+    for spec in value.split(';'):
+      var route: MessageRoute
+      let parts = spec.split(',').mapIt(it.strip())
+      if parts.len == 3 and parts[1] != parts[2]:
+        for action in ir.actions:
+          if action.name == parts[0] and action.owner == gaoNim and
+              action.params.len == 1 and action.params[0].typ == "String":
+            route.action = lowerCamel(action.name)
+        var index = 0
+        for field in ir.stateFields:
+          if field.isComputed: continue
+          inc index
+          if field.typ != "String": continue
+          if field.name == parts[1]: route.request = index
+          if field.name == parts[2]:
+            route.response = index
+            route.stream = swiftIdent(field.name & "Events")
+      if route.action.len == 0 or route.request == 0 or route.response == 0 or
+          result.anyIt(it.action == route.action or it.stream == route.stream or
+                       it.request in [route.request, route.response] or it.response == route.request):
+        diagnostics.add mkDiagnostic(token.range, gsError,
+          "Each bridge.messages entry needs a unique Nim action with one String argument and two distinct unused stored String fields",
+          "GUI_CODEGEN_MESSAGE")
+        return @[]
+      result.add(route)
+
+proc observedComponents(ir: GuiIrProgram, diagnostics: var seq[GuiDiagnostic]): HashSet[string] =
+  ## Opt in only for views whose dependencies are visible to the DSL.
+  for token in ir.tokens:
+    if token.tokenKey != "scene.observeFields": continue
+    let names = if token.value != nil and token.value.kind == geStringLit: token.value.strVal else: ""
+    for item in names.split(','):
+      let name = item.strip()
+      if name.len == 0 or ir.components.allIt(it.name != name):
+        diagnostics.add mkDiagnostic(token.range, gsError,
+          "scene.observeFields needs a comma-separated list of component names. Unknown component '" & name & "'",
+          "GUI_CODEGEN_OBSERVE_FIELDS")
+      else:
+        result.incl name
+
+proc emitObservedState(ir: GuiIrProgram, fields: OrderedSet[string]): string =
+  # Keep a single published state for reducers, bindings and custom Combine
+  # subscriptions. Only the opted-in bodies read these Observation properties.
+  # Compare copy-on-write storage for arrays, never every row of a large list.
+  result = """  @MainActor @Observable
+  final class FieldChanges {
+"""
+  for field in fields:
+    result.add "    var changed_" & field & " = false\n"
+  result.add """  }
+  let fieldChanges = FieldChanges()
+
+  private func sameBuffer<T>(_ a: [T], _ b: [T]) -> Bool {
+    a.count == b.count && (a.isEmpty || a.withUnsafeBufferPointer { left in
+      b.withUnsafeBufferPointer { right in left.baseAddress == right.baseAddress }
+    })
+  }
+
+  @Published var state: GUIState {
+    didSet {
+"""
+  for name in fields:
+    let test = if ir.stateFields.anyIt(swiftIdent(it.name) == name and it.typ.endsWith("[]")):
+        "!sameBuffer(oldValue." & name & ", state." & name & ")"
+      else:
+        "oldValue." & name & " != state." & name
+    result.add "      if " & test & " { fieldChanges.changed_" & name & ".toggle() }\n"
+  result.add "    }\n  }"
+
+proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRoute],
+                        selective: HashSet[string]): string =
   var outLines: seq[string] = @[]
+  var observed: OrderedSet[string]
   let windowDecl = ir.window
   let hasWindowTitle = windowDecl.hasTitle
+  # Older generators reject unknown window fields but accept custom tokens.
+  let singleWindow = ir.tokens.anyIt(it.tokenKey == "scene.singleWindow" and
+    it.value != nil and it.value.kind == geBoolLit and it.value.boolVal)
   let hasWindowDefaultSize = windowDecl.hasWidth and windowDecl.hasHeight
   let hasWindowConstraints = windowDecl.hasMinWidth or windowDecl.hasMinHeight or windowDecl.hasMaxWidth or windowDecl.hasMaxHeight
   let shouldCloseOnLastWindow = windowDecl.hasClosePolicy and windowDecl.closeAppOnLastWindowClose
@@ -1343,6 +1506,8 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
 
   outLines.add "import Foundation"
   outLines.add "import SwiftUI"
+  if selective.len > 0: outLines.add "import Observation"
+  if routes.len > 0: outLines.add "import Combine"
   if needsAppKit:
     outLines.add "#if os(macOS)"
     outLines.add "import AppKit"
@@ -1547,18 +1712,59 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
 
   outLines.add "@MainActor"
   outLines.add "final class GUIStore: ObservableObject {"
-  outLines.add "  @Published var state: GUIState"
+  let liveInput = liveInputTag(ir)
+  let publishedSlot = outLines.len
+  if liveInput >= 0:
+    outLines.add """
+  @Published private var snapshot: GUIState
+  private var draft: String?
+  var state: GUIState {
+    get {
+      guard let draft else { return snapshot }
+      var value = snapshot
+      value.inputText = draft
+      return value
+    }
+    set {
+      draft = nil
+      snapshot = newValue
+    }
+  }
+
+  // The field editor already drew the character. Keep the draft immediately
+  // available for all actions without invalidating unrelated views. A real
+  // bridge update (such as a completion) still publishes through state.
+  func editInput(_ value: String) {
+    guard !runtime.isShuttingDown, (draft ?? snapshot.inputText) != value else { return }
+    draft = value
+    send(.inputChanged)
+  }"""
+  else:
+    outLines.add "  @Published var state: GUIState"
   outLines.add "  private lazy var runtime = GUIRuntime(store: self)"
+  for route in routes:
+    outLines.add "  let " & route.stream & " = PassthroughSubject<Data, Never>()"
   if windowDecl.hasSuppressDefaultMenus and windowDecl.suppressDefaultMenus:
     outLines.add "#if os(macOS)"
     outLines.add "  let shortcutMonitor = KeyboardShortcutMonitor()"
     outLines.add "#endif"
   outLines.add ""
   outLines.add "  init(initial: GUIState = GUIState()) {"
-  outLines.add "    self.state = initial"
+  if liveInput >= 0:
+    outLines.add "    self.snapshot = initial"
+  else:
+    outLines.add "    self.state = initial"
   outLines.add "  }"
   outLines.add ""
   outLines.add "  func send(_ action: GUIAction) {"
+  outLines.add "    guard !runtime.isShuttingDown else { return }"
+  for route in routes:
+    outLines.add "    if case let ." & route.action & "(message) = action {"
+    outLines.add "      let input = GUIBridgeFieldValue(fieldId: " & $route.request &
+      ", valueType: guiBridgeValueTypeString, payload: Data(message.utf8))"
+    outLines.add "      runtime.runBridgeDispatch([\"action\": .action(action)], fields: [input])"
+    outLines.add "      return"
+    outLines.add "    }"
   outLines.add "    var next = state"
   outLines.add "    let owner = guiActionOwner(action)"
   outLines.add "    var effects: [GUIEffectCommand] = []"
@@ -1572,7 +1778,7 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
   outLines.add "        \"owner\": .string(guiActionOwnerText(owner))"
   outLines.add "      ]))"
   outLines.add "    }"
-  outLines.add "    state = next"
+  outLines.add "    if owner != .nim { state = next }"
   outLines.add "    runtime.enqueue(effects)"
   outLines.add "  }"
   outLines.add ""
@@ -1584,13 +1790,11 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
   var hasAppShutdown = false
   for i, action in ir.actions:
     if action.name == "AppShutdown":
-      outLines.add "    runtime.dispatchShutdownAction(actionTag: " & $i & ", state: state)"
-      outLines.add "    runtime.awaitShutdownComplete(timeoutMs: 3000, completion: completion)"
+      outLines.add "    runtime.shutdown(actionTag: " & $i & ", completion: completion)"
       hasAppShutdown = true
       break
   if not hasAppShutdown:
-    outLines.add "    runtime.shutdown()"
-    outLines.add "    completion()"
+    outLines.add "    runtime.shutdown(completion: completion)"
   outLines.add "  }"
   outLines.add "}"
   outLines.add ""
@@ -1625,6 +1829,8 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
   for component in ir.components:
     # Build local context for this component
     var localCtx = ctx
+    if component.name in selective and liveInput < 0:
+      new(localCtx.viewInputs)
     for ls in component.localState:
       localCtx.localNames.incl swiftIdent(ls.name)
     for eb in component.envBindings:
@@ -1635,6 +1841,7 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
       localCtx.localNames.incl swiftIdent(lb.name)
 
     outLines.add "struct Component_" & swiftIdent(component.name) & ": View {"
+    let storeLine = outLines.len
     outLines.add "  @ObservedObject var store: GUIStore"
 
     # @Binding and regular params
@@ -1793,6 +2000,28 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
       outLines.add "}"
     outLines.add ""
 
+    # A row drawn entirely from parameters should not subscribe to every
+    # publication of the store just to dispatch an action from a button.
+    # Keep subscriptions when a row reads, binds or forwards the store.
+    var observesState = false
+    for i in storeLine + 1 ..< outLines.len:
+      if "store" in outLines[i].replace("store.send(", ""):
+        observesState = true
+        break
+    if not observesState:
+      outLines[storeLine] = "  let store: GUIStore"
+    elif localCtx.viewInputs != nil and localCtx.viewInputs[].len > 0:
+      var bindsStore = false
+      var bodyLine = -1
+      for i in storeLine + 1 ..< outLines.len:
+        if "$store" in outLines[i]: bindsStore = true
+        if outLines[i] == "  var body: some View {": bodyLine = i
+      if not bindsStore and bodyLine >= 0:
+        outLines[storeLine] = "  let store: GUIStore"
+        for field in localCtx.viewInputs[]:
+          observed.incl field
+          outLines[bodyLine].add "\n    let _ = store.fieldChanges.changed_" & field
+
     # Xcode #Preview block for this component
     outLines.add "#Preview {"
     var previewArgs = "store: GUIStore()"
@@ -1806,6 +2035,8 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
     outLines.add "}"
     outLines.add ""
 
+  if observed.len > 0:
+    outLines[publishedSlot] = emitObservedState(ir, observed)
   outLines.add "struct GUIRootView: View {"
   outLines.add "  @ObservedObject var store: GUIStore"
 
@@ -1856,14 +2087,26 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
     outLines.add "@MainActor"
     outLines.add "final class GUILifecycleDelegate: NSObject, NSApplicationDelegate {"
     outLines.add "  static var onShutdown: ((@escaping @Sendable () -> Void) -> Void)?"
+    outLines.add "  private var terminating = false"
     outLines.add ""
     outLines.add "  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {"
-    outLines.add "    true"
+    var keepAliveKey = ""
+    for token in ir.tokens:
+      if token.tokenKey == "scene.keepAlivePreference" and token.value != nil and token.value.kind == geStringLit:
+        keepAliveKey = token.value.strVal
+    if keepAliveKey.len == 0:
+      outLines.add "    true"
+    else:
+      outLines.add "    !UserDefaults.standard.bool(forKey: \"" & escapeSwiftString(keepAliveKey) & "\")"
     outLines.add "  }"
     outLines.add ""
     outLines.add "  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {"
     outLines.add "    guard let onShutdown = GUILifecycleDelegate.onShutdown else { return .terminateNow }"
-    outLines.add "    onShutdown { sender.reply(toApplicationShouldTerminate: true) }"
+    outLines.add "    guard !terminating else { return .terminateLater }"
+    outLines.add "    terminating = true"
+    outLines.add "    onShutdown {"
+    outLines.add "      DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }"
+    outLines.add "    }"
     outLines.add "    return .terminateLater"
     outLines.add "  }"
     outLines.add "}"
@@ -1878,11 +2121,19 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
     outLines.add "  @NSApplicationDelegateAdaptor(GUILifecycleDelegate.self) private var guiLifecycleDelegate"
     outLines.add "#endif"
   outLines.add ""
+  let title = escapeSwiftString(if hasWindowTitle: windowDecl.title else: appName)
+  let windowGroup = if hasWindowTitle: "WindowGroup(\"" & title & "\")" else: "WindowGroup"
+  if singleWindow:
+    outLines.add "  private func mainScene<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some Scene {"
+    outLines.add "#if os(macOS)"
+    outLines.add "    Window(\"" & title & "\", id: \"main\") { content() }"
+    outLines.add "#else"
+    outLines.add "    " & windowGroup & " { content() }"
+    outLines.add "#endif"
+    outLines.add "  }"
+    outLines.add ""
   outLines.add "  var body: some Scene {"
-  if hasWindowTitle:
-    outLines.add "    WindowGroup(\"" & escapeSwiftString(windowDecl.title) & "\") {"
-  else:
-    outLines.add "    WindowGroup {"
+  outLines.add "    " & (if singleWindow: "mainScene" else: windowGroup) & " {"
   outLines.add "      GUIRootView(store: store)"
   if shouldCloseOnLastWindow or needsAppKit:
     outLines.add "        .onAppear {"
@@ -1934,7 +2185,7 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
   outLines.add "        }"
   if hasShortcutMonitor:
     outLines.add "#if os(macOS)"
-    outLines.add "        .onChange(of: store.state.keybinds) { newValue in"
+    outLines.add "        .onChange(of: store.state.keybinds) { _, newValue in"
     outLines.add "          store.shortcutMonitor.reloadBindings(from: newValue)"
     outLines.add "        }"
     outLines.add "#endif"
@@ -1967,7 +2218,19 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string): string =
 
   outLines.join("\n") & "\n"
 
-proc emitRuntimeSwift(): string =
+proc emitRuntimeSwift(routes: seq[MessageRoute]): string =
+  let capabilities = if routes.len > 0: "7" else: "3"
+  var messages, delivery, publish: string
+  if routes.len > 0:
+    # Validate the entire patch before sending any events. Preserve the wire
+    # order across channels, including several replies in a single poll.
+    messages = "    var messages: [(UInt16, Data)] = []\n"
+    delivery = "      if valueType == 8 {\n" &
+        "        messages.append((fieldId, payload))\n        offset = end\n        continue\n      }\n"
+    publish = "    for (field, message) in messages {\n      switch field {\n"
+    for route in routes:
+      publish.add("      case " & $route.response & ": store." & route.stream & ".send(message)\n")
+    publish.add("      default: break\n      }\n    }\n")
   """
 import Foundation
 import SwiftUI
@@ -2103,8 +2366,9 @@ func guiColor(_ hexOrName: String) -> Color {
 
 @MainActor
 final class GUIRuntime {
-  private unowned let store: GUIStore
+  private weak var store: GUIStore?
   private var timerTasks: [String: Task<Void, Never>] = [:]
+  private var requestTasks: [UUID: Task<Void, Never>] = [:]
   private var streamTasks: [String: Task<Void, Never>] = [:]
   private var websocketTasks: [String: URLSessionWebSocketTask] = [:]
   private let bridgeRuntime = GUIBridgeRuntime()
@@ -2113,50 +2377,29 @@ final class GUIRuntime {
   private var notifyStarted = false
   private var dispatchInFlight = false
   private var pollQueued = false
+  private(set) var isShuttingDown = false
+  private var shutdownCompletions: [@Sendable () -> Void] = []
+  private var didFinishShutdown = false
 
   init(store: GUIStore) {
     self.store = store
   }
 
-  func dispatchShutdownAction(actionTag: UInt32, state: GUIState?) {
-    // Dispatch a shutdown action to the bridge without waiting.
-    // This gives the Nim event loop thread a chance to send QUIT messages.
-    guard let bridgePath = resolveBridgeDylibPath() else { return }
-    bridgeRuntime.maybeReload(path: bridgePath)
-    if !bridgeRuntime.load(path: bridgePath) { return }
-    let payload = makeBridgePayload(actionTag: actionTag, state: state)
-    _ = bridgeRuntime.dispatch(payload: payload)
-  }
-
-  func awaitShutdownComplete(timeoutMs: Int32, completion: @escaping @Sendable () -> Void) {
-    // Wait for the Nim event loop to finish graceful shutdown on a background
-    // thread, then clean up and call completion on the main thread.
-    nonisolated(unsafe) let runtime = self.bridgeRuntime
-    Task.detached { [weak self] in
-      _ = runtime.waitShutdown(timeoutMs: timeoutMs)
-      await MainActor.run {
-        self?.shutdown()
-        completion()
-      }
-    }
-  }
-
-  private var hasShutDown = false
-
-  func shutdown() {
-    guard !hasShutDown else { return }
-    hasShutDown = true
+  func shutdown(actionTag: UInt32? = nil, completion: @escaping @Sendable () -> Void) {
+    if didFinishShutdown { completion(); return }
+    shutdownCompletions.append(completion)
+    guard !isShuttingDown else { return }
+    // Stop all producers before asking the bridge to exit. A queued poll
+    // must not dispatch into a worker that is already stopping.
+    isShuttingDown = true
     notifySource?.cancel()
     notifySource = nil
 
-    for (_, task) in timerTasks {
-      task.cancel()
-    }
+    for task in timerTasks.values { task.cancel() }
     timerTasks.removeAll()
-
-    for (_, task) in streamTasks {
-      task.cancel()
-    }
+    for task in requestTasks.values { task.cancel() }
+    requestTasks.removeAll()
+    for task in streamTasks.values { task.cancel() }
     streamTasks.removeAll()
 
     for (_, socket) in websocketTasks {
@@ -2164,7 +2407,36 @@ final class GUIRuntime {
     }
     websocketTasks.removeAll()
 
-    bridgeRuntime.unload()
+    guard let actionTag, bridgeRuntime.isLoaded else {
+      finishShutdown(unload: true)
+      return
+    }
+    let payload = makeBridgePayload(actionTag: actionTag, state: store?.state)
+    _ = bridgeRuntime.dispatch(payload: payload)
+    guard let wait = bridgeRuntime.shutdownWaiter else {
+      finishShutdown(unload: false)
+      return
+    }
+    // The main actor owns the library for the entire wait. Only the blocking
+    // join runs off the main thread, so AppKit can keep processing events.
+    Task {
+      let joined = await Task.detached { wait(3000) }.value
+      self.finishShutdown(unload: joined)
+    }
+  }
+
+  private func finishShutdown(unload: Bool) {
+    if unload {
+      bridgeRuntime.unload()
+    } else {
+      // The OS will reclaim the dylib at process exit. dlclose here could
+      // unmap code that is still running on a Nim worker.
+      logBridge("warning", "bridge did not confirm shutdown; keeping library loaded", code: "GUI_BRIDGE_SHUTDOWN")
+    }
+    didFinishShutdown = true
+    let completions = shutdownCompletions
+    shutdownCompletions.removeAll()
+    for completion in completions { completion() }
   }
 
   private func startBridgeNotifySource() {
@@ -2175,6 +2447,7 @@ final class GUIRuntime {
 
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
     source.setEventHandler { [weak self] in
+      guard self?.isShuttingDown == false else { return }
       // Drain all bytes from the pipe
       var buf = [UInt8](repeating: 0, count: 64)
       while Darwin.read(fd, &buf, buf.count) > 0 {}
@@ -2188,25 +2461,24 @@ final class GUIRuntime {
   }
 
   private func enqueuePollAction() {
-    guard let pollTag = guiBridgePollActionTag,
+    guard !isShuttingDown, let pollTag = guiBridgePollActionTag,
           let action = guiActionFromTag(pollTag) else { return }
-    store.send(action)
+    store?.send(action)
   }
 
   func enqueue(_ commands: [GUIEffectCommand]) {
     for command in commands {
+      guard !isShuttingDown else { return }
       run(command)
     }
   }
 
   private func run(_ command: GUIEffectCommand) {
     switch command.name {
-    case "timer.once":
-      runTimerOnce(command.args)
+    case "timer.once", "timer.debounce":
+      runTimer(command.args, repeating: false)
     case "timer.interval":
-      runTimerInterval(command.args)
-    case "timer.debounce":
-      runTimerDebounce(command.args)
+      runTimer(command.args, repeating: true)
     case "http.request":
       runHttpRequest(command.args)
     case "stream.sse":
@@ -2235,48 +2507,26 @@ final class GUIRuntime {
   }
 
   private func sendAction(_ value: GUIAnyValue?) {
-    guard let action = value?.actionValue else { return }
-    store.send(action)
+    guard !isShuttingDown, !Task.isCancelled, let action = value?.actionValue else { return }
+    store?.send(action)
   }
 
-  private func runTimerOnce(_ args: [String: GUIAnyValue]) {
-    let ms = args["ms"]?.intValue ?? 0
-    let action = args["action"]
-    Task {
-      if ms > 0 {
-        try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
-      }
-      await MainActor.run {
-        self.sendAction(action)
-      }
-    }
-  }
-
-  private func runTimerInterval(_ args: [String: GUIAnyValue]) {
+  private func runTimer(_ args: [String: GUIAnyValue], repeating: Bool) {
     let id = args["id"]?.stringValue ?? UUID().uuidString
-    let ms = max(1, args["ms"]?.intValue ?? 1000)
+    let ms = max(repeating ? 1 : 0, args["ms"]?.intValue ?? 0)
     let action = args["action"]
     timerTasks[id]?.cancel()
-    timerTasks[id] = Task {
-      while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
-        await MainActor.run {
-          self.sendAction(action)
+    timerTasks[id] = Task { [weak self] in
+      repeat {
+        if ms > 0 {
+          do { try await Task.sleep(for: .milliseconds(ms)) }
+          catch { return }
         }
-      }
-    }
-  }
-
-  private func runTimerDebounce(_ args: [String: GUIAnyValue]) {
-    let id = args["id"]?.stringValue ?? "default"
-    let ms = max(1, args["ms"]?.intValue ?? 300)
-    let action = args["action"]
-    timerTasks[id]?.cancel()
-    timerTasks[id] = Task {
-      try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
-      await MainActor.run {
+        guard !Task.isCancelled, let self, self.store != nil else { return }
+        // Clear first so a handler can schedule another timer with this ID.
+        if !repeating { self.timerTasks[id] = nil }
         self.sendAction(action)
-      }
+      } while repeating && !Task.isCancelled
     }
   }
 
@@ -2304,16 +2554,14 @@ final class GUIRuntime {
       }
     }
 
-    Task {
+    let id = UUID()
+    requestTasks[id] = Task { [weak self] in
+      defer { self?.requestTasks[id] = nil }
       do {
         _ = try await URLSession.shared.data(for: request)
-        await MainActor.run {
-          self.sendAction(args["onSuccess"])
-        }
+        self?.sendAction(args["onSuccess"])
       } catch {
-        await MainActor.run {
-          self.sendAction(args["onError"])
-        }
+        self?.sendAction(args["onError"])
       }
     }
   }
@@ -2326,20 +2574,21 @@ final class GUIRuntime {
     let taskId = args["id"]?.stringValue ?? UUID().uuidString
 
     streamTasks[taskId]?.cancel()
-    streamTasks[taskId] = Task {
+    streamTasks[taskId] = Task { [weak self] in
+      defer { if !Task.isCancelled { self?.streamTasks[taskId] = nil } }
       var request = URLRequest(url: url)
       request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
       do {
         let (bytes, _) = try await URLSession.shared.bytes(for: request)
-        await MainActor.run { self.sendAction(args["onOpen"]) }
+        self?.sendAction(args["onOpen"])
 
         var dataBuffer = ""
         for try await line in bytes.lines {
-          if Task.isCancelled { break }
+          guard !Task.isCancelled, let self else { return }
           if line.isEmpty {
             if !dataBuffer.isEmpty {
-              await MainActor.run { self.sendAction(args["onEvent"]) }
+              self.sendAction(args["onEvent"])
               dataBuffer = ""
             }
             continue
@@ -2349,7 +2598,7 @@ final class GUIRuntime {
           }
         }
       } catch {
-        await MainActor.run { self.sendAction(args["onError"]) }
+        self?.sendAction(args["onError"])
       }
     }
   }
@@ -2368,25 +2617,21 @@ final class GUIRuntime {
     ws.resume()
     sendAction(args["onOpen"])
 
-    @Sendable func receiveLoop() {
-      ws.receive { [weak self] result in
-        guard let self else { return }
-        switch result {
-        case .success:
-          Task { @MainActor in
-            self.sendAction(args["onMessage"])
-          }
-          receiveLoop()
-        case .failure:
-          Task { @MainActor in
-            self.sendAction(args["onError"])
-            self.sendAction(args["onClose"])
-          }
+    Task { [weak self] in
+      do {
+        while self?.websocketTasks[id] === ws {
+          _ = try await ws.receive()
+          guard self?.websocketTasks[id] === ws else { return }
+          self?.sendAction(args["onMessage"])
         }
+      } catch {
+        // A canceled socket can finish after its replacement has opened.
+        guard let self, self.websocketTasks[id] === ws else { return }
+        self.websocketTasks[id] = nil
+        self.sendAction(args["onError"])
+        if self.websocketTasks[id] == nil { self.sendAction(args["onClose"]) }
       }
     }
-
-    receiveLoop()
   }
 
   private func runHttpChunked(_ args: [String: GUIAnyValue]) {
@@ -2397,40 +2642,58 @@ final class GUIRuntime {
 
     let taskId = args["id"]?.stringValue ?? UUID().uuidString
     streamTasks[taskId]?.cancel()
-    streamTasks[taskId] = Task {
+    streamTasks[taskId] = Task { [weak self] in
+      defer { if !Task.isCancelled { self?.streamTasks[taskId] = nil } }
       var request = URLRequest(url: url)
       request.httpMethod = "GET"
       do {
         let (bytes, _) = try await URLSession.shared.bytes(for: request)
         for try await _ in bytes {
-          if Task.isCancelled { break }
-          await MainActor.run { self.sendAction(args["onChunk"]) }
+          guard !Task.isCancelled, let self else { return }
+          self.sendAction(args["onChunk"])
         }
-        await MainActor.run { self.sendAction(args["onComplete"]) }
+        self?.sendAction(args["onComplete"])
       } catch {
-        await MainActor.run { self.sendAction(args["onError"]) }
+        self?.sendAction(args["onError"])
       }
     }
   }
 
-  private func runBridgeDispatch(_ args: [String: GUIAnyValue]) {
-    guard let action = args["action"]?.actionValue else {
+  func runBridgeDispatch(_ args: [String: GUIAnyValue], fields: [GUIBridgeFieldValue]? = nil) {
+    guard let store, let action = args["action"]?.actionValue else {
       return
     }
 
-    guard let bridgePath = resolveBridgeDylibPath() else {
-      logBridge("warning", "bridge dylib not found; skipping Nim-owned action", code: "GUI_BRIDGE_DYLIB_MISSING")
-      return
+    // Keep the worker's library and notification descriptor paired until
+    // shutdown. Resolution can hit the filesystem on every keystroke.
+    if !bridgeRuntime.isLoaded {
+      guard let path = resolveBridgeDylibPath() else {
+        logBridge("warning", "bridge dylib not found; skipping Nim-owned action", code: "GUI_BRIDGE_DYLIB_MISSING")
+        return
+      }
+      guard bridgeRuntime.load(path: path) else {
+        logBridge("error", "failed to load bridge function table", code: "GUI_BRIDGE_ABI_MISMATCH")
+        return
+      }
     }
 
     let actionTag = UInt32(args["actionTag"]?.intValue ?? Int(guiActionTag(action)))
-    let isPollAction = (guiBridgePollActionTag != nil && actionTag == guiBridgePollActionTag!)
-    if dispatchInFlight {
-      if isPollAction {
-        pollQueued = true
-      }
+    if dispatchInFlight && actionTag == guiBridgePollActionTag {
+      pollQueued = true
       return
     }
+    // A bridge result may emit more Nim-owned actions. Capture the state
+    // after each reducer, without recursively entering the current dispatch.
+    let payload = makeBridgePayload(actionTag: actionTag, state: store.state, input: fields)
+    if dispatchInFlight {
+      DispatchQueue.main.async { [weak self] in self?.dispatchBridgePayload(payload) }
+    } else {
+      dispatchBridgePayload(payload)
+    }
+  }
+
+  private func dispatchBridgePayload(_ payload: Data) {
+    guard !isShuttingDown, let store else { return }
     dispatchInFlight = true
     defer {
       dispatchInFlight = false
@@ -2442,15 +2705,8 @@ final class GUIRuntime {
       }
     }
 
-    let payload = makeBridgePayload(actionTag: actionTag, state: store.state)
-    let correlation = UUID().uuidString
-
     // Run bridge dispatch synchronously on the main actor to prevent
     // concurrent state mutations that crash SwiftUI during layout.
-    bridgeRuntime.maybeReload(path: bridgePath)
-    if !bridgeRuntime.load(path: bridgePath) {
-      logBridge("error", "failed to load bridge function table", code: "GUI_BRIDGE_ABI_MISMATCH")
-    }
     startBridgeNotifySource()
 
     let started = Date()
@@ -2462,7 +2718,7 @@ final class GUIRuntime {
 
     if !result.diagnostics.isEmpty,
        let text = String(data: result.diagnostics, encoding: .utf8) {
-      logBridge("info", "[\(correlation)] " + text, code: "GUI_BRIDGE_DIAGNOSTIC")
+      logBridge("info", "[\(UUID().uuidString)] " + text, code: "GUI_BRIDGE_DIAGNOSTIC")
     }
 
     if !result.statePatch.isEmpty {
@@ -2479,20 +2735,22 @@ final class GUIRuntime {
     }
   }
 
-  private func makeBridgePayload(actionTag: UInt32, state: GUIState?) -> Data {
+  private func makeBridgePayload(actionTag: UInt32, state: GUIState?, input: [GUIBridgeFieldValue]? = nil) -> Data {
     var payload = Data()
     var tag = actionTag.littleEndian
     withUnsafeBytes(of: &tag) { payload.append(contentsOf: $0) }
 
-    var fields = guiBridgeEncodeRequestFields(actionTag: actionTag, state: state)
+    var fields = input ?? guiBridgeEncodeRequestFields(actionTag: actionTag, state: state)
     if fields.count > Int(UInt16.max) {
       fields = Array(fields.prefix(Int(UInt16.max)))
     }
 
     var fieldCount = UInt16(fields.count).littleEndian
     withUnsafeBytes(of: &fieldCount) { payload.append(contentsOf: $0) }
-    var reserved: UInt16 = 0
-    withUnsafeBytes(of: &reserved) { payload.append(contentsOf: $0) }
+    // Request bits 0 and 1 advertise remove/append (6) and indexed (7) array updates.
+    // Bit 2 opts in to binary messages (8) outside the published view state.
+    var capabilities = UInt16(""" & capabilities & """).littleEndian
+    withUnsafeBytes(of: &capabilities) { payload.append(contentsOf: $0) }
 
     for field in fields {
       var idLE = field.fieldId.littleEndian
@@ -2536,7 +2794,7 @@ final class GUIRuntime {
   }
 
   private func applyBridgeStatePatch(_ patchData: Data) {
-    guard !patchData.isEmpty else { return }
+    guard let store, !patchData.isEmpty else { return }
 
     func readU16(_ data: Data, _ offset: Int) -> UInt16? {
       guard offset + 1 < data.count else { return nil }
@@ -2560,7 +2818,7 @@ final class GUIRuntime {
     var offset = 4 // u16 count + u16 reserved
     var nextState = store.state
     var appliedAny = false
-
+""" & messages & """
     for _ in 0..<fieldCount {
       guard let fieldId = readU16(patchData, offset),
             offset + 7 < patchData.count else {
@@ -2579,7 +2837,7 @@ final class GUIRuntime {
         return
       }
       let payload = patchData.subdata(in: offset..<end)
-      if guiBridgeApplyPatchField(state: &nextState, fieldId: fieldId, valueType: valueType, payload: payload) {
+""" & delivery & """      if guiBridgeApplyPatchField(state: &nextState, fieldId: fieldId, valueType: valueType, payload: payload) {
         appliedAny = true
       }
       offset = end
@@ -2588,7 +2846,7 @@ final class GUIRuntime {
     if appliedAny {
       store.state = nextState
     }
-  }
+""" & publish & """  }
 
   private func resolveBridgeDylibPath() -> String? {
     let env = ProcessInfo.processInfo.environment
@@ -2908,9 +3166,10 @@ struct GUIBridgeDispatchResult {
 }
 
 final class GUIBridgeRuntime {
+  var isLoaded: Bool { false }
+  var shutdownWaiter: (@Sendable (Int32) -> Bool)? { nil }
   func load(path: String) -> Bool { false }
   func unload() {}
-  func maybeReload(path: String) {}
   func dispatch(payload: Data) -> GUIBridgeDispatchResult { .empty }
   func getNotifyFd() -> Int32 { -1 }
   func waitShutdown(timeoutMs: Int32) -> Bool { false }
@@ -2928,8 +3187,9 @@ proc emitSwiftSources*(
 
   let appName = if ir.appName.len > 0: ir.appName else: "GuiApp"
 
-  let mainSwift = emitGeneratedSwift(ir, appName)
-  let runtimeSwift = emitRuntimeSwift()
+  let routes = messageRoutes(ir, diagnostics)
+  let mainSwift = emitGeneratedSwift(ir, appName, routes, observedComponents(ir, diagnostics))
+  let runtimeSwift = emitRuntimeSwift(routes)
 
   let mainPath = generatedDir / "GUI.generated.swift"
   writeFile(mainPath, mainSwift)
@@ -2947,6 +3207,7 @@ proc emitSwiftSources*(
   generatedFiles.add customAggregatePath
 
   let bridgeStubPath = generatedDir / "GUIBridgeSwift.generated.swift"
-  if not fileExists(bridgeStubPath):
-    writeFile(bridgeStubPath, emitBridgeSwiftStub())
+  # A bridge-enabled project replaces this stub in emitBridgeArtifacts.
+  # Keep the generated API in sync on regeneration in either mode.
+  writeFile(bridgeStubPath, emitBridgeSwiftStub())
   generatedFiles.add bridgeStubPath
