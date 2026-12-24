@@ -1444,6 +1444,18 @@ proc messageRoutes(ir: GuiIrProgram, diagnostics: var seq[GuiDiagnostic]): seq[M
         return @[]
       result.add(route)
 
+proc sceneCommands(ir: GuiIrProgram, diagnostics: var seq[GuiDiagnostic]): string =
+  ## Apps may define a SwiftUI Commands type alongside their custom views.
+  ## Accept a simple type name only, not a Swift expression.
+  for token in ir.tokens:
+    if token.tokenKey != "scene.commands": continue
+    let name = if token.value != nil and token.value.kind == geStringLit: token.value.strVal.strip() else: ""
+    if name.len == 0 or name == "_" or swiftIdent(name) != name or result.len > 0:
+      diagnostics.add mkDiagnostic(token.range, gsError,
+        "scene.commands needs a single Swift Commands type name", "GUI_CODEGEN_SCENE_COMMANDS")
+    else:
+      result = name
+
 proc observedComponents(ir: GuiIrProgram, diagnostics: var seq[GuiDiagnostic]): HashSet[string] =
   ## Opt in only for views whose dependencies are visible to the DSL.
   for token in ir.tokens:
@@ -1488,13 +1500,17 @@ proc emitObservedState(ir: GuiIrProgram, fields: OrderedSet[string]): string =
   result.add "    }\n  }"
 
 proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRoute],
-                        selective: HashSet[string]): string =
+                        selective: HashSet[string], commands: string): string =
   var outLines: seq[string] = @[]
   var observed: OrderedSet[string]
   let windowDecl = ir.window
   let hasWindowTitle = windowDecl.hasTitle
   # Older generators reject unknown window fields but accept custom tokens.
   let singleWindow = ir.tokens.anyIt(it.tokenKey == "scene.singleWindow" and
+    it.value != nil and it.value.kind == geBoolLit and it.value.boolVal)
+  let isolateCommands = commands.len > 0 and ir.tokens.anyIt(it.tokenKey == "scene.isolateCommands" and
+    it.value != nil and it.value.kind == geBoolLit and it.value.boolVal)
+  let hideOnQuit = ir.tokens.anyIt(it.tokenKey == "scene.hideOnQuit" and
     it.value != nil and it.value.kind == geBoolLit and it.value.boolVal)
   let hasWindowDefaultSize = windowDecl.hasWidth and windowDecl.hasHeight
   let hasWindowConstraints = windowDecl.hasMinWidth or windowDecl.hasMinHeight or windowDecl.hasMaxWidth or windowDecl.hasMaxHeight
@@ -2010,7 +2026,9 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRo
         break
     if not observesState:
       outLines[storeLine] = "  let store: GUIStore"
-    elif localCtx.viewInputs != nil and localCtx.viewInputs[].len > 0:
+    elif localCtx.viewInputs != nil:
+      # For opted-in components, a wrapper that only forwards the store
+      # has an empty input set. Let its children subscribe for themselves.
       var bindsStore = false
       var bodyLine = -1
       for i in storeLine + 1 ..< outLines.len:
@@ -2038,7 +2056,10 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRo
   if observed.len > 0:
     outLines[publishedSlot] = emitObservedState(ir, observed)
   outLines.add "struct GUIRootView: View {"
-  outLines.add "  @ObservedObject var store: GUIStore"
+  if isolateCommands:
+    outLines.add "  let store: GUIStore"
+  else:
+    outLines.add "  @ObservedObject var store: GUIStore"
 
   if ir.tabs.len > 0:
     for tabDecl in ir.tabs:
@@ -2104,18 +2125,33 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRo
     outLines.add "    guard let onShutdown = GUILifecycleDelegate.onShutdown else { return .terminateNow }"
     outLines.add "    guard !terminating else { return .terminateLater }"
     outLines.add "    terminating = true"
+    if hideOnQuit:
+      outLines.add "    // Release the UI immediately. Keep its store and bridge alive through the join."
+      outLines.add "    if !sender.isHidden { sender.hide(nil) }"
     outLines.add "    onShutdown {"
-    outLines.add "      DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }"
+    outLines.add "      guiOnTerminationLoop { sender.reply(toApplicationShouldTerminate: true) }"
     outLines.add "    }"
     outLines.add "    return .terminateLater"
     outLines.add "  }"
+    if hideOnQuit:
+      outLines.add ""
+      outLines.add "  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {"
+      outLines.add "    !terminating"
+      outLines.add "  }"
     outLines.add "}"
     outLines.add "#endif"
     outLines.add ""
 
   outLines.add "@main"
   outLines.add "struct " & swiftIdent(appName) & ": App {"
-  outLines.add "  @StateObject private var store = GUIStore()"
+  if isolateCommands:
+    # The scene owns the store reference. Views subscribe to individual
+    # fields or the whole object. Subscribing the App as well would rebuild
+    # its menu graph during tracking for every unrelated state publication.
+    outLines.add "  private typealias SceneState<Value> = SwiftUI.State<Value>"
+    outLines.add "  @SceneState private var store = GUIStore()"
+  else:
+    outLines.add "  @StateObject private var store = GUIStore()"
   if shouldCloseOnLastWindow:
     outLines.add "#if os(macOS)"
     outLines.add "  @NSApplicationDelegateAdaptor(GUILifecycleDelegate.self) private var guiLifecycleDelegate"
@@ -2135,26 +2171,41 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRo
   outLines.add "  var body: some Scene {"
   outLines.add "    " & (if singleWindow: "mainScene" else: windowGroup) & " {"
   outLines.add "      GUIRootView(store: store)"
+  # Window(id:) already supplies the title and restores the last size. An
+  # AppKit lookup by creation order can resize a separate Settings window
+  # instead of the library when the single main window reopens.
+  if singleWindow and hasWindowConstraints:
+    var bounds: seq[string]
+    if windowDecl.hasMinWidth: bounds.add "minWidth: " & formatSwiftDouble(windowDecl.minWidth)
+    if windowDecl.hasMaxWidth: bounds.add "maxWidth: " & formatSwiftDouble(windowDecl.maxWidth)
+    if windowDecl.hasMinHeight: bounds.add "minHeight: " & formatSwiftDouble(windowDecl.minHeight)
+    if windowDecl.hasMaxHeight: bounds.add "maxHeight: " & formatSwiftDouble(windowDecl.maxHeight)
+    outLines.add "#if os(macOS)"
+    outLines.add "        .frame(" & bounds.join(", ") & ")"
+    outLines.add "#endif"
   if shouldCloseOnLastWindow or needsAppKit:
     outLines.add "        .onAppear {"
     if shouldCloseOnLastWindow:
       outLines.add "#if os(macOS)"
       outLines.add "          GUILifecycleDelegate.onShutdown = { completion in store.shutdown(completion: completion) }"
       outLines.add "#endif"
-    if needsAppKit:
+    if needsAppKit and (not singleWindow or hasTitleBarPreference):
       outLines.add "#if os(macOS)"
-      outLines.add "          if let window = NSApplication.shared.windows.first {"
-      if hasWindowTitle:
+      if singleWindow:
+        outLines.add "          if let window = NSApplication.shared.windows.first(where: { $0.identifier?.rawValue == \"main\" }) {"
+      else:
+        outLines.add "          if let window = NSApplication.shared.windows.first {"
+      if hasWindowTitle and not singleWindow:
         outLines.add "            window.title = \"" & escapeSwiftString(windowDecl.title) & "\""
-      if hasWindowDefaultSize:
+      if hasWindowDefaultSize and not singleWindow:
         outLines.add "            window.setContentSize(NSSize(width: " &
           formatSwiftDouble(windowDecl.width) & ", height: " &
           formatSwiftDouble(windowDecl.height) & "))"
-      if windowDecl.hasMinWidth or windowDecl.hasMinHeight:
+      if not singleWindow and (windowDecl.hasMinWidth or windowDecl.hasMinHeight):
         let minW = if windowDecl.hasMinWidth: formatSwiftDouble(windowDecl.minWidth) else: "window.minSize.width"
         let minH = if windowDecl.hasMinHeight: formatSwiftDouble(windowDecl.minHeight) else: "window.minSize.height"
         outLines.add "            window.minSize = NSSize(width: " & minW & ", height: " & minH & ")"
-      if windowDecl.hasMaxWidth or windowDecl.hasMaxHeight:
+      if not singleWindow and (windowDecl.hasMaxWidth or windowDecl.hasMaxHeight):
         let maxW = if windowDecl.hasMaxWidth: formatSwiftDouble(windowDecl.maxWidth) else: "window.maxSize.width"
         let maxH = if windowDecl.hasMaxHeight: formatSwiftDouble(windowDecl.maxHeight) else: "window.maxSize.height"
         outLines.add "            window.maxSize = NSSize(width: " & maxW & ", height: " & maxH & ")"
@@ -2206,6 +2257,10 @@ proc emitGeneratedSwift(ir: GuiIrProgram, appName: string, routes: seq[MessageRo
     outLines.add "        }"
     outLines.add "    }"
     outLines.add "#endif"
+  if commands.len > 0:
+    outLines.add "#if os(macOS)"
+    outLines.add "    .commands { " & commands & "(store: store) }"
+    outLines.add "#endif"
   # Settings scene (macOS)
   if ir.settingsComponent.len > 0:
     outLines.add "#if os(macOS)"
@@ -2235,6 +2290,19 @@ proc emitRuntimeSwift(routes: seq[MessageRoute]): string =
 import Foundation
 import SwiftUI
 import Security
+#if os(macOS)
+import AppKit
+
+// terminateLater runs AppKit's nested modal loop. If terminate() itself
+// was called from a main-queue block, GCD cannot drain another main-queue
+// block until that loop exits. Run the reply in a mode AppKit services.
+func guiOnTerminationLoop(_ action: @escaping @MainActor @Sendable () -> Void) {
+  RunLoop.main.perform(inModes: [.common, .modalPanel]) {
+    MainActor.assumeIsolated { action() }
+  }
+  CFRunLoopWakeUp(CFRunLoopGetMain())
+}
+#endif
 
 enum GUIAnyValue {
   case string(String)
@@ -2417,11 +2485,20 @@ final class GUIRuntime {
       finishShutdown(unload: false)
       return
     }
-    // The main actor owns the library for the entire wait. Only the blocking
-    // join runs off the main thread, so AppKit can keep processing events.
-    Task {
-      let joined = await Task.detached { wait(3000) }.value
-      self.finishShutdown(unload: joined)
+    // Start the blocking join directly on a worker. Enqueuing a task on
+    // the main actor first can deadlock a nested AppKit termination loop.
+    #if os(macOS)
+    let appRunning = NSApp?.isRunning == true
+    #endif
+    DispatchQueue.global(qos: .userInitiated).async {
+      let joined = wait(3000)
+      #if os(macOS)
+      if appRunning {
+        guiOnTerminationLoop { self.finishShutdown(unload: joined) }
+        return
+      }
+      #endif
+      DispatchQueue.main.async { self.finishShutdown(unload: joined) }
     }
   }
 
@@ -3188,7 +3265,8 @@ proc emitSwiftSources*(
   let appName = if ir.appName.len > 0: ir.appName else: "GuiApp"
 
   let routes = messageRoutes(ir, diagnostics)
-  let mainSwift = emitGeneratedSwift(ir, appName, routes, observedComponents(ir, diagnostics))
+  let commands = sceneCommands(ir, diagnostics)
+  let mainSwift = emitGeneratedSwift(ir, appName, routes, observedComponents(ir, diagnostics), commands)
   let runtimeSwift = emitRuntimeSwift(routes)
 
   let mainPath = generatedDir / "GUI.generated.swift"

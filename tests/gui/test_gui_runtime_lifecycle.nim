@@ -17,17 +17,24 @@ component Counter {
 component Entries {
   Text(String(entries.count))
 }
+component Wrapper {
+  Entries()
+}
 component Input {
   TextField("Packet", text: packet)
 }
 app Lifecycle {
   window {
     title: "Lifecycle probe"
+    width: 900
+    height: 600
+    minWidth: 480
+    minHeight: 320
     closeAppOnLastWindowClose: true
   }
   tokens {
     scene.singleWindow = true
-    scene.observeFields = "Counter,Entries,Input"
+    scene.observeFields = "Counter,Entries,Input,Wrapper"
     scene.keepAlivePreference = "probe.keepAlive"
     bridge.outputOnly = "snapshot,packet,query,reply"
     bridge.messages = "Read,packet,snapshot; Inspect,query,reply"
@@ -88,6 +95,10 @@ app Lifecycle {
     WindowGroup("Lifecycle probe") { content() }
 #endif""")
   doAssert main.contains("  var body: some Scene {\n    mainScene {")
+  doAssert main.contains(".frame(minWidth: 480.0, minHeight: 320.0)")
+  doAssert main.contains(".defaultSize(width: 900.0, height: 600.0)")
+  doAssert not main.contains("NSApplication.shared.windows.first")
+  doAssert not main.contains("window.setContentSize(")
   doAssert main.contains("let _ = store.fieldChanges.changed_fired")
   doAssert main.contains("let _ = store.fieldChanges.changed_entries")
   doAssert main.contains("struct Component_Input: View {\n  @ObservedObject var store: GUIStore")
@@ -115,6 +126,33 @@ app Lifecycle {
   doAssert not multiMain.contains("private func mainScene")
 
   let valid = readFile(entry)
+  doAssert not multiMain.contains(".commands {")
+  let withCommands = valid.replace("scene.singleWindow = false",
+    "scene.singleWindow = false\n    scene.commands = \"LibraryCommands\"")
+  writeFile(entry, withCommands)
+  let menus = generateGuiProject(entry, root / "menus", defaultGenerateOptions())
+  doAssert not menus.diagnostics.hasErrors
+  let menuSource = readFile(root / "menus/Lifecycle/App/Generated/GUI.generated.swift")
+  doAssert menuSource.contains(".commands { LibraryCommands(store: store) }")
+  doAssert menuSource.contains("@StateObject private var store = GUIStore()")
+  doAssert not menuSource.contains("sender.hide(nil)")
+  writeFile(entry, withCommands.replace("scene.commands =",
+    "scene.isolateCommands = true\n    scene.hideOnQuit = true\n    scene.commands ="))
+  let isolated = generateGuiProject(entry, root / "isolated", defaultGenerateOptions())
+  doAssert not isolated.diagnostics.hasErrors
+  let stableSource = readFile(root / "isolated/Lifecycle/App/Generated/GUI.generated.swift")
+  doAssert stableSource.contains("@SceneState private var store = GUIStore()")
+  doAssert stableSource.contains("if !sender.isHidden { sender.hide(nil) }")
+  doAssert stableSource.find("sender.hide(nil)") < stableSource.find("    onShutdown {")
+  doAssert stableSource.contains("sender.reply(toApplicationShouldTerminate: true)")
+  doAssert stableSource.contains("applicationShouldHandleReopen")
+  doAssert stableSource.contains("struct GUIRootView: View {\n  let store: GUIStore")
+  doAssert stableSource.contains(".commands { LibraryCommands(store: store) }")
+  doAssert stableSource.contains("struct Component_Input: View {\n  @ObservedObject var store: GUIStore")
+  doAssert stableSource.contains("struct Component_Wrapper: View {\n  let store: GUIStore")
+  for bad in ["", "_", "12Type", "Broken()", "Type.With.A.Dot", "Type+more"]:
+    writeFile(entry, withCommands.replace("LibraryCommands", bad))
+    doAssert generateGuiProject(entry, root / "bad", defaultGenerateOptions()).diagnostics.hasErrors
   writeFile(entry, valid.replace("Counter,Entries,Input", "Counter,Missing"))
   doAssert generateGuiProject(entry, root / "bad", defaultGenerateOptions()).diagnostics.hasErrors
   for bad in ["Inspect,query,snapshot", "Read,query,reply", "Inspect,packet,reply",
@@ -333,6 +371,40 @@ import Observation
     for mode in ["", "SIMULATE_TIMEOUT=1 "]:
       writeFile("events", "")
       doAssert execCmd(mode & "GUI_BRIDGE_DYLIB=./bridge.dylib ./probe") == 0
+
+    # AppKit enters a nested event loop on terminateLater. Calling terminate
+    # inside a main-queue callback must not require another main-queue turn.
+    writeFile(root / "Quit.swift", """
+import AppKit
+import Darwin
+@main struct Quit {
+  @MainActor static func main() {
+    alarm(8)
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let delegate = GUILifecycleDelegate()
+    app.delegate = delegate
+    let store = GUIStore()
+    if ProcessInfo.processInfo.environment["NO_BRIDGE"] == nil {
+      store.send(.read(value: "q"))
+    }
+    GUILifecycleDelegate.onShutdown = { done in store.shutdown(completion: done) }
+    DispatchQueue.main.async { NSApp.terminate(nil) }
+    withExtendedLifetime(delegate) { app.run() }
+  }
+}
+""")
+    doAssert execCmd("swiftc -swift-version 6 -j 1 -parse-as-library -target " & target &
+      " App.swift Quit.swift Lifecycle/App/Generated/GUIRuntime.generated.swift" &
+      " Lifecycle/App/Generated/GUIBridgeSwift.generated.swift -o quit") == 0
+    for mode in ["", "NO_BRIDGE=1 ", "SIMULATE_TIMEOUT=1 "]:
+      writeFile("events", "")
+      doAssert execCmd(mode & "GUI_BRIDGE_DYLIB=./bridge.dylib ./quit") == 0
+      let trace = readFile("events")
+      if mode == "NO_BRIDGE=1 ": doAssert trace.len == 0
+      elif mode == "": doAssert trace == "SWU"
+      else: doAssert trace.startsWith("SW")
+    echo "PASS: AppKit termination from a main-queue callback, with and without a loaded bridge"
 
 testLifecycle()
 echo "PASS: GUI array updates, timer replacement and bridge shutdown"

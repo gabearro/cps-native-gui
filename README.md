@@ -83,12 +83,27 @@ inside the app's `tokens` block to generate a single SwiftUI `Window` on
 macOS. Other platforms, older generators and apps without this setting keep
 `WindowGroup`. The window's `closeAppOnLastWindowClose` policy is independent.
 
+Use `scene.commands = "LibraryCommands"` inside the same block to add native
+macOS menu commands. Define a SwiftUI `Commands` type with that name in a
+custom Swift source, taking `let store: GUIStore`. The generator emits
+`.commands { LibraryCommands(store: store) }` on the macOS scene. It accepts
+one unqualified type name. Use SwiftUI focused values for commands that
+depend on the current window or selection.
+
+With `scene.isolateCommands = true`, the scene owns the store reference
+without subscribing to every publication. The generated views still receive
+their normal updates. This lets a frequently updating window keep native
+menus stable while they are open. Supply the command state through focused
+values or explicit observation in your custom commands.
+
 On macOS 14 and iOS 17 or newer, use `scene.observeFields = "Sidebar,Detail"`
 to limit read-only components to the state fields they reference. The
 generator tracks both bare field names and `store.state.field` expressions.
 It compares scalar values and array storage when the store publishes a
 snapshot. A change to one array element refreshes that array's consumers.
 The store still publishes the complete snapshot for Combine subscribers.
+An opted-in component that only forwards the store has no subscription of
+its own. Its children observe their own inputs.
 Components with store bindings and apps using `bridge.liveInput` keep
 whole-store observation.
 
@@ -195,6 +210,11 @@ For apps with `closeAppOnLastWindowClose: true`, `scene.keepAlivePreference`
 names a Boolean key in `UserDefaults.standard`. When enabled, closing the last
 window leaves the application running. Provide a menu bar item or another way
 to reopen it. Quit still calls the normal bridge shutdown path.
+
+Set `scene.hideOnQuit = true` to hide the app's windows when a user quits
+while the worker finishes saving. The app still waits for the shutdown
+callback before replying to AppKit. This option leaves the last-window
+preference and ordinary background operation unchanged.
 
 ## Development
 
