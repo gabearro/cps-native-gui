@@ -1,5 +1,6 @@
 .DS_Store
 .nimcache/
+/src/cps/gui/cli
 nimcache/
 *.exe
 *.dll

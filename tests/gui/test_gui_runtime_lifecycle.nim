@@ -3,6 +3,7 @@
 import std/[os, strutils, tempfiles]
 when defined(macosx):
   import std/osproc
+  import ./swift_fixture
 import cps/gui
 
 proc testLifecycle() =
@@ -167,13 +168,7 @@ app Lifecycle {
       return
     # Keep the generated store, app delegate, runtime and bridge as-is.
     # Run an async command-line entry point in place of the SwiftUI scene.
-    var code = main.replace("@main\n", "")
-    # Command Line Tools can compile SwiftUI, but have no Xcode preview plug-in.
-    while "#Preview {" in code:
-      let first = code.find("#Preview {")
-      let last = code.find("\n}", first)
-      doAssert last > first
-      code.delete(first .. last + 1)
+    let code = main.withoutPreviews.replace("@main\n", "")
     writeFile(root / "App.swift", code)
     writeFile(root / "bridge.c", """
 #include "GUIBridge.generated.h"

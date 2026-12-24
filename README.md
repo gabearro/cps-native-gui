@@ -227,8 +227,10 @@ nimble testMms
 The generator library supports ARC, ORC, and AtomicARC. `nimble testMms`
 runs its supported surface under all three memory managers.
 
-Tests cover parsing, semantic checks, golden Swift output, bridge generation,
-and the macro frontend.
+Tests cover parsing, semantic checks, CLI parity, Swift output, bridge
+generation and macro frontends. On macOS, the suite also type-checks a
+generated SwiftUI application and exercises deferred AppKit termination
+with a local bridge.
 
 ## License
 

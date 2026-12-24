@@ -1,6 +1,9 @@
 import std/[os, strutils]
 import cps/gui
 import cps/gui/[ir, swift_codegen, xcodeproj_codegen]
+when defined(macosx):
+  import std/osproc
+  import ./swift_fixture
 
 let tmpRoot = getTempDir() / "cps_gui_swiftui_advanced_features"
 if dirExists(tmpRoot):
@@ -181,10 +184,18 @@ assert mainSwift.contains("LabeledContent(\"Username\", value: store.state.selec
 # LabeledContent with content closure
 assert mainSwift.contains("LabeledContent(\"Status\") {")
 
-# ProgressView with binding value
-assert mainSwift.contains("ProgressView(\"Upload\", value: $store.state.progress, total: 100.0)")
+# ProgressView displays a value. Editable controls above still use bindings.
+assert mainSwift.contains("ProgressView(\"Upload\", value: store.state.progress, total: 100.0)")
 
 # Form view
 assert mainSwift.contains("Form {")
+
+when defined(macosx):
+  # Text assertions alone previously accepted an invalid Binding<Double>.
+  let generated = scaffold.appDir / "App" / "Generated"
+  writeFile(generated / "GUI.generated.swift", mainSwift.withoutPreviews)
+  let target = (when defined(arm64): "arm64" else: "x86_64") & "-apple-macosx14.0"
+  doAssert execCmd("swiftc -swift-version 6 -j 1 -parse-as-library -typecheck -target " &
+    target & " " & quoteShell(generated) & "/*.swift") == 0
 
 echo "PASS: GUI advanced SwiftUI feature codegen"

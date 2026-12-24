@@ -540,6 +540,8 @@ proc emitModifierCall(
   let head =
     if argsText.len > 0:
       "." & modName & "(" & argsText.join(", ") & ")"
+    elif modDecl.children.len > 0:
+      "." & modName
     else:
       "." & modName & "()"
 
@@ -987,18 +989,6 @@ proc emitNode(
     for arg in named:
       let key = swiftIdent(arg.name)
       if key in ["selection", "sortOrder"]:
-        constructorParts.add key & ": " & emitBindingExpr(ctx, arg.value)
-      else:
-        constructorParts.add key & ": " & emitExpr(ctx, arg.value, uiContext = true)
-
-  elif nodeLeaf == "ProgressView":
-    # ProgressView(value: binding, total: expr, label: ...)
-    callHead = nodeLeaf
-    for arg in node.args:
-      constructorParts.add emitExpr(ctx, arg, uiContext = true)
-    for arg in named:
-      let key = swiftIdent(arg.name)
-      if key == "value":
         constructorParts.add key & ": " & emitBindingExpr(ctx, arg.value)
       else:
         constructorParts.add key & ": " & emitExpr(ctx, arg.value, uiContext = true)

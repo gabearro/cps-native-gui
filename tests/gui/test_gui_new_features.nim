@@ -868,7 +868,7 @@ block testLetBindingWithExplicitType:
     }
   """)
   assert errors.len == 0, "Errors: " & errors.join(", ")
-  assert "let count: Int = 42" in swift, "Expected typed let binding:\n" & swift
+  assert "private var count: Int { 42 }" in swift, "Expected a typed computed property:\n" & swift
   echo "PASS: let binding with explicit type"
 
 # ---- Binding.constant expression ----
@@ -1774,7 +1774,8 @@ block testProgressView:
     }
   """)
   assert errors.len == 0, "Errors: " & errors.join(", ")
-  assert "ProgressView(" in swift, "Expected ProgressView in:\n" & swift
+  assert "ProgressView(value: store.state.progress)" in swift, "Expected a read-only progress value:\n" & swift
+  assert "ProgressView(\"Loading...\")" in swift
   echo "PASS: ProgressView"
 
 # ---- Form and Section ----
@@ -2007,7 +2008,9 @@ block testLetBindings:
     }
   """)
   assert errors.len == 0, "Errors: " & errors.join(", ")
-  assert "let fullName: String = " in swift, "Expected let binding in:\n" & swift
+  assert "private var fullName: String { " in swift
+  assert "store.state.firstName" in swift and "store.state.lastName" in swift
+  assert "Text(fullName)" in swift
   echo "PASS: let bindings in component"
 
 # ---- Label and Image ----
