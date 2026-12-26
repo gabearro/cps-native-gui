@@ -1,4 +1,4 @@
-version = "1.0.1"
+version = "1.1.0"
 author = "Gabriel Arrouye"
 description = "Nim GUI DSL and SwiftUI project generator."
 license = "MIT"

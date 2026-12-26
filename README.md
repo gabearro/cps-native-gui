@@ -31,7 +31,7 @@ extended, and built with Apple's toolchain.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-native-gui@#v1.0.1
+nimble install https://github.com/gabearro/cps-native-gui@1.1.0
 ```
 
 ## A small application
